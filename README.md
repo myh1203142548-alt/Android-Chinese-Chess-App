@@ -2,7 +2,7 @@
 
 一款原生 Android 中国象棋应用,使用 Kotlin + Jetpack Compose 构建。内置自研象棋 AI 引擎,支持人机对弈、双人对战、残局闯关、古谱学习与对局复盘。
 
-**[下载 Android 安装包（APK，约 16.2 MB）](https://github.com/myh1203142548-alt/Android-Chinese-Chess-App/releases/download/v1.0.0/XiangqiAndroid-1.0.0.apk)**
+**[下载 Android 安装包（APK，约 17.4 MB）](https://github.com/myh1203142548-alt/Android-Chinese-Chess-App/releases/download/v1.0.0/XiangqiAndroid-1.0.0.apk)**
 
 支持 Android 7.0 及以上设备,无需登录 GitHub 即可下载。
 
