@@ -31,6 +31,14 @@ class GameHistoryStorage(context: Context) {
         return emptyList()
     }
 
+    fun replaceAll(entries: List<GameHistoryEntry>): List<GameHistoryEntry> {
+        val normalized = entries
+            .sortedByDescending { it.timestampMs }
+            .take(MAX_ENTRIES)
+        saveAll(normalized)
+        return normalized
+    }
+
     private fun saveAll(entries: List<GameHistoryEntry>) {
         prefs.edit().putString(KEY_ENTRIES, GameHistoryCodec.encode(entries)).apply()
     }
@@ -38,6 +46,6 @@ class GameHistoryStorage(context: Context) {
     companion object {
         private const val PREFS_NAME = "xiangqi_history_prefs"
         private const val KEY_ENTRIES = "entries_v1"
-        private const val MAX_ENTRIES = 50
+        const val MAX_ENTRIES = 200
     }
 }

@@ -2,6 +2,7 @@ package com.xiangqi.android.game
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -20,8 +21,12 @@ import com.xiangqi.android.engine.Notation
 import com.xiangqi.android.engine.Piece
 import com.xiangqi.android.engine.Side
 import com.xiangqi.android.engine.XiangqiAI
+import com.xiangqi.android.history.GameHistoryBackupCodec
+import com.xiangqi.android.history.GameHistoryBackupManager
 import com.xiangqi.android.history.GameHistoryEntry
 import com.xiangqi.android.history.GameHistoryStorage
+import com.xiangqi.android.history.HistoryImportMode
+import com.xiangqi.android.history.HistoryImportPreview
 import com.xiangqi.android.history.computeOpeningSummary
 import com.xiangqi.android.lan.LanConnectionPhase
 import com.xiangqi.android.lan.LanDiscovery
@@ -40,6 +45,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -70,6 +77,17 @@ data class BannerEvent(
     val id: Long,
     val text: String,
     val type: BannerType
+)
+
+data class HistoryBackupUiState(
+    val autoBackupEnabled: Boolean = true,
+    val autoBackupSupported: Boolean = false,
+    val lastAutoBackupMs: Long = 0L,
+    val autoBackupLocation: String = GameHistoryBackupManager.DEFAULT_DOCUMENTS_LABEL,
+    val isWorking: Boolean = false,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+    val pendingImportPreview: HistoryImportPreview? = null
 )
 
 data class GameUiState(
@@ -123,6 +141,8 @@ data class GameUiState(
 class GameViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = GameStorage(application.applicationContext)
     private val historyStorage = GameHistoryStorage(application.applicationContext)
+    private val historyBackupManager = GameHistoryBackupManager(application.applicationContext)
+    private val autoBackupMutex = Mutex()
     private val challengeStorage = ChallengeStorage(application.applicationContext)
     private val lanPrefs = application.applicationContext.getSharedPreferences("xiangqi_lan_prefs", Context.MODE_PRIVATE)
     private val soundManager = SoundManager()
@@ -153,6 +173,17 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     private val _historyEntries = MutableStateFlow(historyStorage.loadAll())
     val historyEntries: StateFlow<List<GameHistoryEntry>> = _historyEntries.asStateFlow()
 
+    private val initialBackupMeta = historyBackupManager.loadMetadata()
+    private val _backupState = MutableStateFlow(
+        HistoryBackupUiState(
+            autoBackupEnabled = initialBackupMeta.enabled,
+            autoBackupSupported = initialBackupMeta.supported,
+            lastAutoBackupMs = initialBackupMeta.lastBackupMs,
+            autoBackupLocation = initialBackupMeta.locationLabel
+        )
+    )
+    val backupState: StateFlow<HistoryBackupUiState> = _backupState.asStateFlow()
+
     private val _challengeStars = MutableStateFlow(challengeStorage.loadStars())
     val challengeStars: StateFlow<Map<Int, Int>> = _challengeStars.asStateFlow()
 
@@ -168,6 +199,13 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     init {
         restoreSavedGame()
         refreshLanNetworkInfo()
+        if (initialBackupMeta.enabled &&
+            initialBackupMeta.supported &&
+            _historyEntries.value.isNotEmpty() &&
+            initialBackupMeta.lastBackupMs == 0L
+        ) {
+            scheduleAutoBackup(_historyEntries.value)
+        }
     }
 
     private fun restoreSavedGame() {
@@ -706,10 +744,14 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteHistoryEntry(id: String) {
-        _historyEntries.value = historyStorage.delete(id)
+        val updated = historyStorage.delete(id)
+        _historyEntries.value = updated
         if (latestArchivedGameId == id) {
             latestArchivedGameId = null
             _uiState.update { it.copy(latestArchivedGameId = null) }
+        }
+        if (updated.isNotEmpty() && _backupState.value.autoBackupEnabled) {
+            scheduleAutoBackup(updated)
         }
     }
 
@@ -717,6 +759,296 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         _historyEntries.value = historyStorage.clearAll()
         latestArchivedGameId = null
         _uiState.update { it.copy(latestArchivedGameId = null) }
+        // Intentionally do not overwrite external auto-backup file so cleared history can be recovered.
+    }
+
+    fun setAutoHistoryBackupEnabled(enabled: Boolean) {
+        val meta = historyBackupManager.setAutoBackupEnabled(enabled)
+        _backupState.update {
+            it.copy(
+                autoBackupEnabled = meta.enabled,
+                autoBackupSupported = meta.supported,
+                lastAutoBackupMs = meta.lastBackupMs,
+                autoBackupLocation = meta.locationLabel,
+                statusMessage = if (enabled) "已开启自动防丢失备份" else "已关闭自动防丢失备份",
+                errorMessage = null
+            )
+        }
+        if (enabled && meta.supported && _historyEntries.value.isNotEmpty()) {
+            scheduleAutoBackup(_historyEntries.value)
+        }
+    }
+
+    fun triggerManualAutoBackup() {
+        val entries = _historyEntries.value
+        if (entries.isEmpty()) {
+            _backupState.update {
+                it.copy(statusMessage = null, errorMessage = "当前暂无可备份的历史对局记录")
+            }
+            return
+        }
+        if (!_backupState.value.autoBackupSupported) {
+            _backupState.update {
+                it.copy(statusMessage = null, errorMessage = "当前安卓版本不支持自动公共目录备份，请使用导出备份文件")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _backupState.update { it.copy(isWorking = true, statusMessage = null, errorMessage = null) }
+            val result = withContext(Dispatchers.IO) {
+                autoBackupMutex.withLock {
+                    historyBackupManager.syncAutoBackup(entries)
+                }
+            }
+            result.onSuccess { meta ->
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        autoBackupEnabled = meta.enabled,
+                        autoBackupSupported = meta.supported,
+                        lastAutoBackupMs = meta.lastBackupMs,
+                        autoBackupLocation = meta.locationLabel,
+                        statusMessage = "已同步 ${entries.size} 盘对局到 ${meta.locationLabel}",
+                        errorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        statusMessage = null,
+                        errorMessage = "自动备份失败：${err.message ?: "存储不可用"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportHistoryToUri(uri: Uri) {
+        val entries = _historyEntries.value
+        if (entries.isEmpty()) {
+            _backupState.update {
+                it.copy(statusMessage = null, errorMessage = "当前暂无可导出的历史对局记录")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _backupState.update { it.copy(isWorking = true, statusMessage = null, errorMessage = null) }
+            val result = withContext(Dispatchers.IO) {
+                historyBackupManager.exportToUri(uri, entries)
+            }
+            result.onSuccess { count ->
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        statusMessage = "已导出 $count 盘历史对局备份文件",
+                        errorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        statusMessage = null,
+                        errorMessage = "导出失败：${err.message ?: "无法写入所选位置"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun prepareShareHistoryBackup(onReady: (Uri) -> Unit) {
+        val entries = _historyEntries.value
+        if (entries.isEmpty()) {
+            _backupState.update {
+                it.copy(statusMessage = null, errorMessage = "当前暂无可分享的历史对局记录")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _backupState.update { it.copy(isWorking = true, statusMessage = null, errorMessage = null) }
+            val result = withContext(Dispatchers.IO) {
+                historyBackupManager.createShareableBackupUri(entries)
+            }
+            result.onSuccess { uri ->
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        statusMessage = "已生成备份文件，请选择发送方式",
+                        errorMessage = null
+                    )
+                }
+                onReady(uri)
+            }.onFailure { err ->
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        statusMessage = null,
+                        errorMessage = "生成分享文件失败：${err.message ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun buildHistoryBackupCode(): String? {
+        val entries = _historyEntries.value
+        if (entries.isEmpty()) {
+            _backupState.update {
+                it.copy(statusMessage = null, errorMessage = "当前暂无可复制的历史对局记录")
+            }
+            return null
+        }
+        return runCatching {
+            GameHistoryBackupCodec.encodeBackupCode(
+                entries = entries,
+                exportedAtMs = System.currentTimeMillis()
+            )
+        }.onSuccess {
+            _backupState.update {
+                it.copy(
+                    statusMessage = "已复制 ${entries.size} 盘对局的备份码，可粘贴发送给新手机",
+                    errorMessage = null
+                )
+            }
+        }.onFailure { err ->
+            _backupState.update {
+                it.copy(
+                    statusMessage = null,
+                    errorMessage = "生成备份码失败：${err.message ?: "未知错误"}"
+                )
+            }
+        }.getOrNull()
+    }
+
+    fun previewHistoryImportFromUri(uri: Uri, sourceLabel: String) {
+        viewModelScope.launch {
+            _backupState.update { it.copy(isWorking = true, statusMessage = null, errorMessage = null) }
+            val readResult = withContext(Dispatchers.IO) {
+                historyBackupManager.readTextFromUri(uri)
+            }
+            readResult.onSuccess { text ->
+                previewHistoryImportFromText(text, sourceLabel)
+            }.onFailure { err ->
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        statusMessage = null,
+                        errorMessage = "读取备份文件失败：${err.message ?: "文件不可读取"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun previewHistoryImportFromText(rawText: String, sourceLabel: String) {
+        viewModelScope.launch {
+            _backupState.update { it.copy(isWorking = true, statusMessage = null, errorMessage = null) }
+            val existing = _historyEntries.value
+            val preview = withContext(Dispatchers.Default) {
+                val decoded = GameHistoryBackupCodec.decodeAny(rawText) ?: return@withContext null
+                if (decoded.entries.isEmpty()) return@withContext null
+                GameHistoryBackupCodec.previewImport(existing, decoded, sourceLabel)
+            }
+            if (preview == null) {
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        statusMessage = null,
+                        errorMessage = "未识别到有效的象棋历史记录备份内容",
+                        pendingImportPreview = null
+                    )
+                }
+            } else {
+                _backupState.update {
+                    it.copy(
+                        isWorking = false,
+                        pendingImportPreview = preview,
+                        errorMessage = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmHistoryImport(mode: HistoryImportMode) {
+        val preview = _backupState.value.pendingImportPreview ?: return
+        val existing = _historyEntries.value
+        val mergeResult = GameHistoryBackupCodec.mergeEntries(
+            existing = existing,
+            imported = preview.validEntries,
+            mode = mode,
+            maxEntries = GameHistoryStorage.MAX_ENTRIES
+        )
+        val saved = historyStorage.replaceAll(mergeResult.mergedEntries)
+        _historyEntries.value = saved
+        if (latestArchivedGameId != null && saved.none { it.id == latestArchivedGameId }) {
+            latestArchivedGameId = null
+            _uiState.update { it.copy(latestArchivedGameId = null) }
+        }
+        val msg = buildString {
+            when (mode) {
+                HistoryImportMode.MERGE -> {
+                    append("已合并导入：新增 ${mergeResult.addedCount} 盘")
+                    if (mergeResult.updatedCount > 0) append("，更新 ${mergeResult.updatedCount} 盘")
+                    if (mergeResult.duplicateCount > 0) append("，跳过重复 ${mergeResult.duplicateCount} 盘")
+                }
+                HistoryImportMode.REPLACE -> {
+                    append("已恢复 ${saved.size} 盘历史对局（已覆盖原有记录）")
+                }
+            }
+            if (mergeResult.trimmedCount > 0) {
+                append("（超出上限 ${GameHistoryStorage.MAX_ENTRIES} 盘已自动保留最新记录）")
+            }
+        }
+        _backupState.update {
+            it.copy(
+                pendingImportPreview = null,
+                statusMessage = msg,
+                errorMessage = null
+            )
+        }
+        if (saved.isNotEmpty() && _backupState.value.autoBackupEnabled) {
+            scheduleAutoBackup(saved)
+        }
+    }
+
+    fun dismissHistoryImportPreview() {
+        _backupState.update { it.copy(pendingImportPreview = null) }
+    }
+
+    fun clearHistoryBackupMessage() {
+        _backupState.update { it.copy(statusMessage = null, errorMessage = null) }
+    }
+
+    fun notifyHistoryBackupError(message: String) {
+        _backupState.update { it.copy(statusMessage = null, errorMessage = message) }
+    }
+
+    fun defaultHistoryBackupFileName(): String = historyBackupManager.defaultBackupFileName()
+
+    fun initialDocumentsBackupUri(): Uri? = historyBackupManager.initialDocumentsBackupUri()
+
+    private fun scheduleAutoBackup(entries: List<GameHistoryEntry>) {
+        if (entries.isEmpty() || !_backupState.value.autoBackupEnabled || !_backupState.value.autoBackupSupported) {
+            return
+        }
+        val snapshot = entries.toList()
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = autoBackupMutex.withLock {
+                historyBackupManager.syncAutoBackup(snapshot)
+            }
+            result.onSuccess { meta ->
+                _backupState.update {
+                    it.copy(
+                        autoBackupEnabled = meta.enabled,
+                        autoBackupSupported = meta.supported,
+                        lastAutoBackupMs = meta.lastBackupMs,
+                        autoBackupLocation = meta.locationLabel
+                    )
+                }
+            }
+        }
     }
 
     private fun recordChallengeOutcomeIfApplicable(status: GameStatus) {
@@ -751,7 +1083,11 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
             openingSummary = computeOpeningSummary(initialFen, moves),
             customTitle = customTitle
         )
-        _historyEntries.value = historyStorage.upsert(entry)
+        val updated = historyStorage.upsert(entry)
+        _historyEntries.value = updated
+        if (updated.isNotEmpty() && _backupState.value.autoBackupEnabled) {
+            scheduleAutoBackup(updated)
+        }
         currentGameArchived = status.isGameOver
         return entry.id
     }

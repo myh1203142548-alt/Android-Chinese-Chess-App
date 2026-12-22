@@ -1,5 +1,14 @@
 package com.xiangqi.android.ui.history
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,10 +31,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,7 +65,9 @@ import androidx.compose.ui.unit.sp
 import com.xiangqi.android.engine.GameStatus
 import com.xiangqi.android.engine.Side
 import com.xiangqi.android.game.GameMode
+import com.xiangqi.android.game.HistoryBackupUiState
 import com.xiangqi.android.history.GameHistoryEntry
+import com.xiangqi.android.history.HistoryImportMode
 import com.xiangqi.android.ui.components.formatGameOutcome
 import com.xiangqi.android.ui.theme.XiangqiColors
 import java.text.SimpleDateFormat
@@ -70,15 +85,63 @@ private enum class HistoryFilter(val label: String) {
 fun GameHistoryScreen(
     entries: List<GameHistoryEntry>,
     activeGameMovesCount: Int,
+    backupState: HistoryBackupUiState,
+    defaultBackupFileName: () -> String,
+    initialDocumentsBackupUri: () -> Uri?,
     onBack: () -> Unit,
     onSelectEntry: (GameHistoryEntry) -> Unit,
     onReplayCurrentGame: () -> Unit,
     onDeleteEntry: (String) -> Unit,
-    onClearAll: () -> Unit
+    onClearAll: () -> Unit,
+    onToggleAutoBackup: (Boolean) -> Unit,
+    onSyncAutoBackupNow: () -> Unit,
+    onExportHistoryToUri: (Uri) -> Unit,
+    onPrepareShareBackup: ((Uri) -> Unit) -> Unit,
+    onBuildBackupCode: () -> String?,
+    onPreviewImportFromUri: (Uri, String) -> Unit,
+    onPreviewImportFromText: (String, String) -> Unit,
+    onConfirmImport: (HistoryImportMode) -> Unit,
+    onDismissImportPreview: () -> Unit,
+    onClearBackupMessage: () -> Unit,
+    onNotifyBackupError: (String) -> Unit
 ) {
+    val context = LocalContext.current
     var selectedFilter by remember { mutableStateOf(HistoryFilter.ALL) }
     var pendingDeleteEntry by remember { mutableStateOf<GameHistoryEntry?>(null) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
+    var showBackupDialog by remember { mutableStateOf(false) }
+    var showImportCodeDialog by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            onExportHistoryToUri(uri)
+        }
+    }
+
+    val openDocumentContract = remember {
+        object : ActivityResultContracts.OpenDocument() {
+            override fun createIntent(context: Context, input: Array<String>): Intent {
+                return super.createIntent(context, input).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        initialDocumentsBackupUri()?.let { initialUri ->
+                            putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = openDocumentContract
+    ) { uri ->
+        if (uri != null) {
+            onPreviewImportFromUri(uri, "备份文件")
+        }
+    }
 
     val dateFormatter = remember { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()) }
 
@@ -145,13 +208,16 @@ fun GameHistoryScreen(
                     )
                 }
 
-                if (entries.isNotEmpty()) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Surface(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable { showClearAllConfirm = true },
-                        color = XiangqiColors.RosewoodMid,
-                        border = BorderStroke(1.dp, XiangqiColors.RosewoodLight),
+                            .clickable { showBackupDialog = true },
+                        color = XiangqiColors.AntiqueGold.copy(alpha = 0.2f),
+                        border = BorderStroke(1.dp, XiangqiColors.GoldBright.copy(alpha = 0.65f)),
                         shape = RoundedCornerShape(8.dp)
                     ) {
                         Row(
@@ -159,17 +225,83 @@ fun GameHistoryScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.DeleteSweep,
-                                contentDescription = "清空记录",
-                                tint = XiangqiColors.MutedCream,
+                                imageVector = Icons.Filled.CloudDone,
+                                contentDescription = "备份与恢复",
+                                tint = XiangqiColors.GoldBright,
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "清空",
-                                color = XiangqiColors.MutedCream,
+                                text = "备份/恢复",
+                                color = XiangqiColors.GoldBright,
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    if (entries.isNotEmpty()) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showClearAllConfirm = true },
+                            color = XiangqiColors.RosewoodMid,
+                            border = BorderStroke(1.dp, XiangqiColors.RosewoodLight),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.DeleteSweep,
+                                    contentDescription = "清空记录",
+                                    tint = XiangqiColors.MutedCream,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "清空",
+                                    color = XiangqiColors.MutedCream,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Backup status or error feedback banner
+            val feedbackText = backupState.errorMessage ?: backupState.statusMessage
+            if (!feedbackText.isNullOrBlank()) {
+                val isError = !backupState.errorMessage.isNullOrBlank()
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isError) XiangqiColors.VermilionRed.copy(alpha = 0.25f) else Color(0xFF14532D).copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, if (isError) XiangqiColors.CrimsonBright else Color(0xFF4ADE80))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = feedbackText,
+                            color = if (isError) Color(0xFFFCA5A5) else Color(0xFFDCFCE7),
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onClearBackupMessage, modifier = Modifier.size(26.dp)) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "关闭提示",
+                                tint = if (isError) Color(0xFFFCA5A5) else Color(0xFFDCFCE7),
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     }
@@ -303,6 +435,32 @@ fun GameHistoryScreen(
                             color = XiangqiColors.MutedCream.copy(alpha = 0.7f),
                             fontSize = 12.sp
                         )
+                        if (entries.isEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Button(
+                                onClick = { showBackupDialog = true },
+                                colors = ButtonDefaults.buttonColors(containerColor = XiangqiColors.AntiqueGold)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Restore,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "换机 / 重装后恢复历史记录",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Text(
+                                text = "可从 Documents/中国象棋 自动备份文件或备份码找回棋局",
+                                color = XiangqiColors.MutedCream.copy(alpha = 0.72f),
+                                fontSize = 11.5.sp,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             } else {
@@ -358,7 +516,7 @@ fun GameHistoryScreen(
             titleContentColor = XiangqiColors.Parchment,
             textContentColor = XiangqiColors.MutedCream,
             title = { Text("清空全部历史对局？", fontWeight = FontWeight.Bold) },
-            text = { Text("将清除所有已保存的复盘对局记录，确定继续吗？") },
+            text = { Text("将清除应用内所有已保存的复盘对局记录，确定继续吗？\n（已生成的外部自动备份文件不会立即被清空，以便误删恢复。）") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -375,6 +533,87 @@ fun GameHistoryScreen(
                     Text("取消", color = XiangqiColors.Parchment)
                 }
             }
+        )
+    }
+
+    if (showBackupDialog) {
+        HistoryBackupDialog(
+            backupState = backupState,
+            entriesCount = entries.size,
+            onDismiss = { showBackupDialog = false },
+            onToggleAutoBackup = onToggleAutoBackup,
+            onSyncAutoBackupNow = onSyncAutoBackupNow,
+            onExportJson = {
+                showBackupDialog = false
+                runCatching {
+                    exportLauncher.launch(defaultBackupFileName())
+                }.onFailure {
+                    onNotifyBackupError("无法打开文件保存器，请稍后重试")
+                }
+            },
+            onShareBackup = {
+                showBackupDialog = false
+                onPrepareShareBackup { shareUri ->
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                        putExtra(Intent.EXTRA_SUBJECT, "中国象棋对局历史备份")
+                        clipData = ClipData.newRawUri("中国象棋历史备份", shareUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "发送对局历史备份"))
+                    }.onFailure {
+                        onNotifyBackupError("未找到可用于分享的应用")
+                    }
+                }
+            },
+            onCopyBackupCode = {
+                val code = onBuildBackupCode()
+                if (code != null) {
+                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("中国象棋历史备份码", code))
+                    showBackupDialog = false
+                }
+            },
+            onImportFromFile = {
+                showBackupDialog = false
+                runCatching {
+                    importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream", "*/*"))
+                }.onFailure {
+                    onNotifyBackupError("无法打开文件选择器，请稍后重试")
+                }
+            },
+            onOpenImportCodeDialog = {
+                showBackupDialog = false
+                showImportCodeDialog = true
+            }
+        )
+    }
+
+    if (showImportCodeDialog) {
+        HistoryImportCodeDialog(
+            onDismiss = { showImportCodeDialog = false },
+            onPasteFromClipboard = {
+                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)
+                    ?.coerceToText(context)
+                    ?.toString()
+            },
+            onParseCode = { raw ->
+                showImportCodeDialog = false
+                onPreviewImportFromText(raw, "备份码")
+            }
+        )
+    }
+
+    backupState.pendingImportPreview?.let { preview ->
+        HistoryImportPreviewDialog(
+            preview = preview,
+            hasExistingEntries = entries.isNotEmpty(),
+            onDismiss = onDismissImportPreview,
+            onConfirm = onConfirmImport
         )
     }
 }

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="xiangqi_history_prefs.xml" />
+        <include domain="sharedpref" path="xiangqi_challenge_prefs.xml" />
+        <include domain="sharedpref" path="xiangqi_study_prefs.xml" />
+        <include domain="sharedpref" path="xiangqi_prefs.xml" />
+        <exclude domain="sharedpref" path="xiangqi_lan_prefs.xml" />
+        <exclude domain="sharedpref" path="xiangqi_backup_meta_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="xiangqi_history_prefs.xml" />
+        <include domain="sharedpref" path="xiangqi_challenge_prefs.xml" />
+        <include domain="sharedpref" path="xiangqi_study_prefs.xml" />
+        <include domain="sharedpref" path="xiangqi_prefs.xml" />
+        <exclude domain="sharedpref" path="xiangqi_lan_prefs.xml" />
+        <exclude domain="sharedpref" path="xiangqi_backup_meta_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>

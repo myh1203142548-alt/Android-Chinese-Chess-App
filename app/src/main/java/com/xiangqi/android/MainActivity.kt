@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
                 val vm: GameViewModel = viewModel()
                 val gameState by vm.uiState.collectAsState()
                 val historyEntries by vm.historyEntries.collectAsState()
+                val backupState by vm.backupState.collectAsState()
                 val challengeStars by vm.challengeStars.collectAsState()
                 val lanState by vm.lanState.collectAsState()
                 val studyStorage = remember { StudyProgressStorage(applicationContext) }
@@ -137,6 +138,9 @@ class MainActivity : ComponentActivity() {
                         GameHistoryScreen(
                             entries = historyEntries,
                             activeGameMovesCount = if (!gameState.status.isGameOver) gameState.moveRecords.size else 0,
+                            backupState = backupState,
+                            defaultBackupFileName = vm::defaultHistoryBackupFileName,
+                            initialDocumentsBackupUri = vm::initialDocumentsBackupUri,
                             onBack = { route = AppRoute.Play },
                             onSelectEntry = { entry ->
                                 route = AppRoute.GameReplay(entry.id)
@@ -148,7 +152,18 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onDeleteEntry = vm::deleteHistoryEntry,
-                            onClearAll = vm::clearAllHistory
+                            onClearAll = vm::clearAllHistory,
+                            onToggleAutoBackup = vm::setAutoHistoryBackupEnabled,
+                            onSyncAutoBackupNow = vm::triggerManualAutoBackup,
+                            onExportHistoryToUri = vm::exportHistoryToUri,
+                            onPrepareShareBackup = vm::prepareShareHistoryBackup,
+                            onBuildBackupCode = vm::buildHistoryBackupCode,
+                            onPreviewImportFromUri = vm::previewHistoryImportFromUri,
+                            onPreviewImportFromText = vm::previewHistoryImportFromText,
+                            onConfirmImport = vm::confirmHistoryImport,
+                            onDismissImportPreview = vm::dismissHistoryImportPreview,
+                            onClearBackupMessage = vm::clearHistoryBackupMessage,
+                            onNotifyBackupError = vm::notifyHistoryBackupError
                         )
                     }
 
