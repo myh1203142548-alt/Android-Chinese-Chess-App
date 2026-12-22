@@ -2,6 +2,10 @@
 
 一款原生 Android 中国象棋应用,使用 Kotlin + Jetpack Compose 构建。内置自研象棋 AI 引擎,支持人机对弈、双人对战、残局闯关、古谱学习与对局复盘。
 
+**[下载 Android 安装包（APK，约 16.2 MB）](https://myh1203142548-alt.github.io/Android-Chinese-Chess-App/%E4%B8%AD%E5%9B%BD%E8%B1%A1%E6%A3%8B.apk)**
+
+支持 Android 7.0 及以上设备,无需登录 GitHub 即可下载。
+
 ## 功能
 
 ### 对弈
@@ -21,7 +25,7 @@
 
 ## AI 引擎
 
-自研搜索引擎,位于 [`app/src/main/java/com/xiangqi/android/engine/`](app/src/main/java/com/xiangqi/android/engine/):
+自研搜索引擎,位于 [`app/src/main/java/com/xiangqi/android/engine/`](https://github.com/myh1203142548-alt/Android-Chinese-Chess-App/tree/main/app/src/main/java/com/xiangqi/android/engine):
 
 - Negamax + Alpha-Beta 剪枝,迭代加深与时间控制
 - Zobrist 哈希置换表(65536 项,区分精确/上界/下界)
@@ -64,7 +68,7 @@
 
 ## 安装
 
-前往 [Releases](../../releases) 下载 `中国象棋.apk`,在 Android 7.0 及以上设备直接安装。
+点击 [下载中国象棋.apk](https://myh1203142548-alt.github.io/Android-Chinese-Chess-App/%E4%B8%AD%E5%9B%BD%E8%B1%A1%E6%A3%8B.apk),在 Android 7.0 及以上设备直接安装。下载过程无需登录 GitHub。
 
 ## 目录结构
 
